@@ -3,9 +3,14 @@
 // Written from scratch against docs/controller-api.md (Season 3 "Combined Arms", also runs on
 // Season 2 rules: every number is read from h.rules at runtime).
 //
-// Design:
-//  - draft: 2 MBTs + 2 scouts (12 pts). MBTs are the hammer, scouts spot, capture and
-//    swat drones. Every hull can capture and shoot.
+// v2 (2026-12-19, candidate — not uploaded yet): objective-first rework after v1's
+// ranked losses (5 of 6 were hill_locked objective blowouts; wins were all eliminations).
+//  - draft: 2 APCs + MBT + scout (12 pts). APCs capture at 2x (centre weight 4 => 8/tick),
+//    MBT is the hammer, scout spots and swats drones.
+//  - movement priority is objectives > chasing: contest enemy-held points by sitting in
+//    the radius (stops their scoring), keep a defender on held points instead of leaving.
+//  - MBTs never target drones (antiAir:false, finite 18 rounds); a hull only fires at a
+//    contact it can see itself (seenBy), so shells are not wasted into buildings/ridges.
 //  - hello(): terrain-weighted distance fields from every objective and from the enemy spawn over
 //    passable tiles (passability read from rules.terrainSpeed, so buildings/water/rock/ruins
 //    are all handled), cost weighted by terrain speed. Movement is gradient descent on a field,
@@ -139,7 +144,7 @@ function laneBlocked(u, tx, ty, units) {
 }
 
 const BAND = { // preferred fighting distance in tiles [min, ideal]
-  mbt: [13, 20], apc: [7, 11], scout: [10, 15], artillery: [30, 45],
+  mbt: [11, 19], apc: [6, 10], scout: [12, 16], artillery: [30, 45],
   missile: [18, 30], engineer: [4, 7], drone: [14, 20],
 };
 
@@ -147,7 +152,7 @@ globalThis.controller = {
   draft(h) {
     const d = h.draft;
     if (!d) return undefined;
-    const pick = ["mbt", "mbt", "scout", "scout"];
+    const pick = ["apc", "apc", "mbt", "scout"];
     const cost = pick.reduce((c, k) => c + (d.costs[k] ?? 99), 0);
     return cost <= d.budget && pick.every(k => d.roster.includes(k)) ? pick : undefined;
   },
@@ -184,7 +189,12 @@ globalThis.controller = {
     for (const c of o.contacts) {
       let s = (1 - c.hpFrac / FP) * 100;
       if (c.kind === "artillery" || c.kind === "missile") s += 25;
-      if (c.kind === "drone") s -= 40;
+      if (c.kind === "apc") s += 35;              // double-capture hull: kill it first
+      if (c.kind === "drone") s -= 200;           // spotters are not worth chasing
+      // enemy sitting on an objective is the one bleeding us points
+      for (const ob of o.objectives || []) {
+        if (dist(c.x, c.y, ob.x, ob.y) < ob.radius) { s += 30 + ob.weight * 8; break; }
+      }
       let nearest = Infinity;
       for (const u of units) nearest = Math.min(nearest, dist(u.x, u.y, c.x, c.y) / FP);
       s -= nearest * 0.7;
@@ -202,13 +212,16 @@ globalThis.controller = {
     const pairs = [];
     for (const u of claimants) {
       objectives.forEach((ob, i) => {
-        if (ob.owner === SIDE && ob.state === "held") return;
         const fd = fieldAt(FIELDS[i], u.x, u.y);
         if (!isFinite(fd)) return;
         let w = ob.weight;
         const isCentre = dist(ob.x, ob.y, CENTRE[0], CENTRE[1]) < FP * 6;
-        if (isCentre && o.tick < centreOpens) w *= 0.15;   // centre locked early (s3)
-        if (u.kind === "apc") w *= 1.6;                    // double capture
+        if (isCentre && o.tick < centreOpens) w *= 0.35;  // pre-position, flanks score first
+        if (ob.owner === 1 - SIDE) w *= 1.8;               // contest: stop their scoring
+        if (ob.owner === SIDE && ob.state === "held") w *= 0.55; // keep a defender, don't abandon
+        if (u.kind === "apc") w *= 1 + ob.weight * 0.45;   // double capture on heavy points
+        if (u.kind === "scout" && isCentre) w *= 0.5;       // scout dies alone in the middle
+        if (u.kind === "mbt" && !isCentre) w *= 0.8;
         pairs.push({ u, i, score: w / (6 + fd) });
       });
     }
@@ -217,7 +230,7 @@ globalThis.controller = {
     for (const p of pairs) {
       if (assignments.has(p.u.id)) continue;
       const n = perObjective.get(p.i) || 0;
-      if (n >= 2) continue;
+      if (n >= 2) continue; // at most two hulls per point
       assignments.set(p.u.id, p.i);
       perObjective.set(p.i, n + 1);
     }
@@ -236,7 +249,16 @@ globalThis.controller = {
         const d = dist(u.x, u.y, c.x, c.y) / FP;
         if (d < nearD) { nearD = d; near = c; }
       }
-      const target = focus || near;
+      let target = focus || near;
+      if (u.kind === "mbt" && target && target.kind === "drone") {
+        target = null;
+        let bd = Infinity;
+        for (const c of o.contacts) {
+          if (c.kind === "drone") continue;
+          const d = dist(u.x, u.y, c.x, c.y) / FP;
+          if (d < bd) { bd = d; target = c; }
+        }
+      }
       const targetD = target ? dist(u.x, u.y, target.x, target.y) / FP : Infinity;
 
       // --- movement decision ---
@@ -257,28 +279,28 @@ globalThis.controller = {
       const gunRange = spec.gun && spec.gun.maxRange ? spec.gun.maxRange / FP : 0;
       const inFight = target && targetD < gunRange + 6 && u.kind !== "drone";
 
+      const assignedOb = assignments.has(u.id) ? objectives[assignments.get(u.id)] : null;
+      const onPoint = assignedOb && dist(u.x, u.y, assignedOb.x, assignedOb.y) < assignedOb.radius;
       if (!dodging) {
-        if (inFight && nearD < band[0]) {
-          // too close: back away while keeping the gun on target
+        if (inFight && nearD < band[0] && !onPoint) {
+          // too close: back away while keeping the gun on target (but never kite off a point)
           const awayA = angleTo(target.x, target.y, u.x, u.y);
           const gx = u.x + Math.cos(awayA / FULL * 2 * Math.PI) * FP * 8;
           const gy = u.y + Math.sin(awayA / FULL * 2 * Math.PI) * FP * 8;
           move = driveToward(u, gx, gy, spec, 1);
-        } else if (inFight && targetD <= gunRange && u.reload === 0) {
+        } else if (inFight && targetD <= gunRange && u.reload === 0 && target.kind !== "drone") {
           move = { steer: 0, throttle: 0 }; // halt for an accurate shot
-        } else if (inFight && targetD > band[1]) {
-          move = driveToward(u, target.x, target.y, spec, 1);
         } else if (assignments.has(u.id)) {
           const i = assignments.get(u.id);
           const ob = objectives[i];
           const dOb = dist(u.x, u.y, ob.x, ob.y) / FP;
-          const inside = dOb < (ob.radius / FP) * 0.8;
-          if (inside && !inFight) {
-            move = { steer: 0, throttle: 0 }; // sit on the point
-          } else if (!inside) {
+          const inside = dOb < (ob.radius / FP) * 0.85;
+          if (inside) {
+            move = { steer: 0, throttle: 0 }; // sit on the point: hold or contest
+          } else {
             move = descendOrder(u, FIELDS[i], spec) || driveToward(u, ob.x, ob.y, spec, 1);
           }
-        } else if (target) {
+        } else if (target && target.kind !== "drone" && targetD < 24) {
           move = driveToward(u, target.x, target.y, spec, 1);
         } else if (myScore > foeScore && ticksLeft < 1200) {
           move = descendOrder(u, FIELD_HOME, spec); // protect the lead
@@ -308,7 +330,9 @@ globalThis.controller = {
         order.aimAt = [Math.round(ax), Math.round(ay)];
         const aimed = Math.abs(angDiff(u.turret, angleTo(u.x, u.y, ax, ay))) <= (spec.gun.aimTolerance || 100);
         const ammoOk = u.ammo === -1 || u.ammo > 0;
-        if (u.reload === 0 && aimed && targetD * FP <= spec.gun.maxRange && ammoOk
+        const iSeeIt = !target.seenBy || target.seenBy.includes(u.id);
+        if (u.reload === 0 && aimed && targetD * FP <= spec.gun.maxRange && ammoOk && iSeeIt
+            && !(u.kind === "mbt" && target.kind === "drone")
             && !laneBlocked(u, ax, ay, o.units)) {
           order.fire = true;
         }
